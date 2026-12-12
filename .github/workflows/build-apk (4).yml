@@ -1,0 +1,252 @@
+name: Build Android APK (ARMv8 / ARMv7 / x86 / Universal)
+
+# Имя этого файла и имя ZIP-архива не важны:
+# workflow сам находит свежий *.zip в репозитории, распаковывает его,
+# ищет внутри settings.gradle(.kts) и собирает проект.
+#
+# Ошибки сборки показываются прямо на странице запуска (раздел Annotations
+# и Summary), поэтому скачивать логи не нужно.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack newest ZIP and locate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/src"
+          mkdir -p "$SRC"
+
+          # все ZIP репозитория, самые свежие (по времени коммита) — первыми
+          mapfile -t zips < <(
+            find . -type f -iname '*.zip' -not -path './.git/*' | while IFS= read -r z; do
+              ct=$(git log -1 --format=%ct -- "$z" 2>/dev/null || true)
+              printf '%s\t%s\n' "${ct:-0}" "$z"
+            done | sort -rn
+          )
+
+          dir=""
+          i=0
+          if [ "${#zips[@]}" -gt 0 ]; then
+            for line in "${zips[@]}"; do
+              z="${line#*$'\t'}"
+              [ -n "$z" ] || continue
+              i=$((i+1))
+              mkdir -p "$SRC/$i"
+              echo "Trying ZIP: $z"
+              unzip -o -q "$z" -d "$SRC/$i" || { echo "skip: cannot unzip"; continue; }
+              s=$(find "$SRC/$i" -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path '*/__MACOSX/*' 2>/dev/null | head -n 1 || true)
+              if [ -n "$s" ]; then
+                dir=$(cd "$(dirname "$s")" && pwd)
+                echo "Using ZIP: $z"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$dir" ]; then
+            # ZIP не нужен, если проект уже лежит в репозитории распакованным
+            s=$(find . -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path './.git/*' 2>/dev/null | head -n 1 || true)
+            if [ -n "$s" ]; then dir=$(cd "$(dirname "$s")" && pwd); fi
+          fi
+
+          if [ -z "$dir" ]; then
+            echo "::error title=Проект не найден::Не найден Android-проект (ни в ZIP, ни в репозитории)"
+            exit 1
+          fi
+          echo "Project dir: $dir"
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Android SDK (preinstalled on runner)
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKM=$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKM" ]; then
+            yes | "$SDKM" --sdk_root="$SDK" --licenses > /dev/null 2>&1 || true
+            "$SDKM" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0" || echo "warning: sdkmanager install failed, Gradle will try itself"
+          else
+            echo "warning: sdkmanager not found, relying on Gradle auto-download"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APKs (split by ABI + universal)
+        id: build
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Error report (shown on the run page, no log download needed)
+        if: always()
+        shell: bash
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/build-report"
+          cp "$RUNNER_TEMP/build.log" "$GITHUB_WORKSPACE/build-report/build.log" 2>/dev/null || true
+          python3 - <<'PY' || true
+          import os, re
+
+          tmp = os.environ.get("RUNNER_TEMP", "/tmp")
+          ws = os.environ.get("GITHUB_WORKSPACE", ".")
+          outcome = os.environ.get("BUILD_OUTCOME", "")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          log_path = os.path.join(tmp, "build.log")
+
+          raw = open(log_path, errors="replace").read() if os.path.exists(log_path) else ""
+          ansi = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+          lines = [ansi.sub("", l.rstrip()) for l in raw.splitlines()]
+
+          def esc(s):
+              return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          found = []  # (категория, текст)
+
+          # 1. Ошибки компилятора Kotlin
+          for l in lines:
+              m = re.match(r"^e: (?:file://)?(.+?):(\d+):(\d+)\s+(.*)$", l)
+              if not m:
+                  m = re.match(r"^e: (?:file://)?(.+?\.kt):? ?\((\d+), (\d+)\):? (.*)$", l)
+              if m:
+                  path, ln, col, msg = m.groups()
+                  found.append(("Kotlin", "%s:%s:%s — %s" % (os.path.basename(path), ln, col, msg)))
+              elif l.startswith("e: "):
+                  found.append(("Kotlin", l[3:]))
+
+          # 2. Ошибки ресурсов / манифеста / javac
+          for l in lines:
+              if re.search(r"AAPT.*error|Manifest merger failed|error: (?!.*warning)", l) and not l.startswith("e: "):
+                  found.append(("Ресурсы / Java", l.strip()))
+
+          # 3. Блок "What went wrong" из Gradle
+          gradle_block = []
+          for i, l in enumerate(lines):
+              if l.startswith("* What went wrong:"):
+                  for x in lines[i + 1:]:
+                      if x.startswith("* Try:") or x.startswith("* Exception is:"):
+                          break
+                      if x.strip():
+                          gradle_block.append(x)
+                  break
+
+          # убираем повторы, сохраняя порядок
+          seen, uniq = set(), []
+          for cat, txt in found:
+              if (cat, txt) not in seen:
+                  seen.add((cat, txt))
+                  uniq.append((cat, txt))
+
+          warnings = sum(1 for l in lines if l.startswith("w: "))
+
+          # --- текст отчёта ---
+          out = []
+          if outcome == "success":
+              out.append("## ✅ Сборка прошла успешно")
+              if warnings:
+                  out.append("\nПредупреждений Kotlin: %d (не критично)." % warnings)
+          elif outcome == "failure":
+              out.append("## ❌ Сборка не удалась")
+              if uniq:
+                  out.append("\n### Ошибки компиляции (%d)\n" % len(uniq))
+                  out.append("```")
+                  out.extend("[%s] %s" % (c, t) for c, t in uniq[:60])
+                  out.append("```")
+              if gradle_block:
+                  out.append("\n### Сообщение Gradle (What went wrong)\n")
+                  out.append("```")
+                  out.extend(gradle_block[:40])
+                  out.append("```")
+              if not uniq and not gradle_block:
+                  out.append("\nРазобрать причину автоматически не удалось. Последние строки лога:\n")
+                  out.append("```")
+                  out.extend(lines[-60:])
+                  out.append("```")
+              out.append("\n_Скопируйте блоки выше и отправьте — этого достаточно, чтобы исправить проблему._")
+          else:
+              out.append("## ⚠️ Сборка не запускалась")
+              out.append("\nОдин из предыдущих шагов завершился ошибкой (см. раздел Annotations вверху страницы).")
+
+          text = "\n".join(out) + "\n"
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(text)
+          os.makedirs(os.path.join(ws, "build-report"), exist_ok=True)
+          with open(os.path.join(ws, "build-report", "errors.txt"), "w", encoding="utf-8") as f:
+              f.write(text)
+
+          # аннотации (видны сверху страницы запуска)
+          if outcome == "failure":
+              for cat, txt in uniq[:25]:
+                  print("::error title=%s::%s" % (esc("Ошибка: " + cat), esc(txt)))
+              if gradle_block and not uniq:
+                  print("::error title=Gradle::%s" % esc(" | ".join(x.strip() for x in gradle_block[:6])))
+          PY
+
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-report
+          path: build-report/
+          if-no-files-found: ignore
+
+      - name: Collect and rename APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          while IFS= read -r -d '' f; do
+            b=$(basename "$f")
+            case "$b" in
+              *arm64-v8a*)   s="ARMv8" ;;
+              *armeabi-v7a*) s="ARMv7" ;;
+              *x86_64*)      s="x86_64" ;;
+              *x86*)         s="x86" ;;
+              *universal*)   s="Universal" ;;
+              *)             s="${b%.apk}" ;;
+            esac
+            cp "$f" "$GITHUB_WORKSPACE/dist/SerialScanner-$s.apk"
+          done < <(find "$PROJECT_DIR" -type f -name '*.apk' -path '*build/outputs/apk/*' -print0)
+          ls -lh "$GITHUB_WORKSPACE/dist"
+          {
+            echo ""
+            echo "### APK"
+            for a in "$GITHUB_WORKSPACE"/dist/*.apk; do
+              echo "- \`$(basename "$a")\` — $(du -h "$a" | cut -f1)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: SerialScanner-APK
+          path: dist/*.apk
+          if-no-files-found: error
